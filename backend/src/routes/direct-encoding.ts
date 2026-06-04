@@ -8,12 +8,25 @@ import { config } from '../config';
 const router = Router();
 
 let mongodb: MongoDBConnector;
+let encoderMapCache: Map<string, string> = new Map();
+let encoderMapLastFetched = 0;
+const ENCODER_MAP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 const getServices = () => {
   if (!mongodb) {
     mongodb = MongoDBConnector.getInstance();
   }
   return { mongodb };
+};
+
+const getEncoderMap = async (): Promise<Map<string, string>> => {
+  const now = Date.now();
+  if (now - encoderMapLastFetched > ENCODER_MAP_TTL_MS) {
+    const { mongodb } = getServices();
+    encoderMapCache = await mongodb.getEmbedEncoderMap();
+    encoderMapLastFetched = now;
+  }
+  return encoderMapCache;
 };
 
 /**
@@ -23,16 +36,30 @@ const getServices = () => {
 router.get('/jobs', async (req, res) => {
   try {
     const { mongodb } = getServices();
-    const limit = req.query.limit ? parseInt(req.query.limit as string) : 30;
-    
-    const jobs = await mongodb.getEmbedJobs(limit);
-    
-    const response: ApiResponse = {
-      success: true,
-      data: jobs
-    };
+    const limit = Math.min(parseInt(req.query.limit as string) || 30, 100);
+    const page  = Math.max(parseInt(req.query.page  as string) || 1, 1);
+    const skip  = (page - 1) * limit;
 
-    res.json(response);
+    const [{ jobs, total }, encoderMap] = await Promise.all([
+      mongodb.getEmbedJobs(limit, skip),
+      getEncoderMap()
+    ]);
+
+    const enriched = (jobs as any[]).map(job => ({
+      ...job,
+      encoderHiveAccount: encoderMap.get(job.assignedWorker) || null
+    }));
+
+    res.json({
+      success: true,
+      data: enriched,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit)
+      }
+    });
   } catch (error) {
     logger.error('Error fetching embed jobs', error);
     const response: ApiResponse = {
@@ -47,15 +74,41 @@ router.get('/jobs', async (req, res) => {
  * GET /api/direct-encoding/stats
  * Get statistics about direct encoding jobs
  */
+const EMBED_ENCODERS_URL = 'https://embed.3speak.tv/api/v0/encoders/community';
+
+const getOnlineEncoderCount = async (): Promise<number> => {
+  try {
+    const res = await fetch(EMBED_ENCODERS_URL, { signal: AbortSignal.timeout(8000) });
+    const data = await res.json() as any;
+    const encoders: any[] = data.encoders || data || [];
+    return encoders.filter((e: any) => e.alive === true).length;
+  } catch {
+    return 0;
+  }
+};
+
 router.get('/stats', async (req, res) => {
   try {
     const { mongodb } = getServices();
-    
-    const stats = await mongodb.getEmbedJobStats();
-    
+
+    const [stats, encoderMap, onlineEncoders] = await Promise.all([
+      mongodb.getEmbedJobStats(),
+      getEncoderMap(),
+      getOnlineEncoderCount()
+    ]);
+
+    const enrichedStats = {
+      ...stats,
+      onlineEncoders,
+      encoderDistribution: stats.encoderDistribution.map(item => ({
+        ...item,
+        hiveAccount: encoderMap.get(item.encoder) || null
+      }))
+    };
+
     const response: ApiResponse = {
       success: true,
-      data: stats
+      data: enrichedStats
     };
 
     res.json(response);
@@ -77,12 +130,11 @@ router.get('/stats', async (req, res) => {
 router.post('/jobs/:owner/:permlink/redispatch', basicAuthMiddleware, async (req, res) => {
   try {
     const { owner, permlink } = req.params;
-    
+
     logger.info(`Admin redispatch request for job: ${owner}/${permlink}`);
 
-    // Get the embed service admin password from config
     const embedAdminPassword = process.env.EMBED_ADMIN_PASSWORD || config.admin.password;
-    
+
     if (!embedAdminPassword) {
       logger.error('EMBED_ADMIN_PASSWORD not configured');
       return res.status(500).json({
@@ -91,9 +143,8 @@ router.post('/jobs/:owner/:permlink/redispatch', basicAuthMiddleware, async (req
       });
     }
 
-    // Forward the request to the embed video service
     const embedApiUrl = `https://embed.3speak.tv/admin/jobs/${owner}/${permlink}/redispatch`;
-    
+
     const embedResponse = await fetch(embedApiUrl, {
       method: 'POST',
       headers: {

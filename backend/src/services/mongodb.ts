@@ -1315,10 +1315,9 @@ export class MongoDBConnector {
   }
 
   /**
-   * Get embed jobs (direct encoding) with video metadata
-   * @param limit Number of jobs to return (default 30)
+   * Get embed jobs (direct encoding) with video metadata, paginated
    */
-  async getEmbedJobs(limit: number = 30) {
+  async getEmbedJobs(limit: number = 30, skip: number = 0) {
     try {
       if (!this.client) {
         throw new Error('Not connected to MongoDB');
@@ -1328,14 +1327,16 @@ export class MongoDBConnector {
       const embedJobsCollection = threespeakDb.collection('embed-jobs');
       const embedVideoCollection = threespeakDb.collection('embed-video');
 
-      // Get last N jobs, sorted by creation date descending
-      const jobs = await embedJobsCollection
-        .find({})
-        .sort({ createdAt: -1 })
-        .limit(limit)
-        .toArray();
+      const [total, jobs] = await Promise.all([
+        embedJobsCollection.countDocuments({}),
+        embedJobsCollection
+          .find({})
+          .sort({ createdAt: -1 })
+          .skip(skip)
+          .limit(limit)
+          .toArray()
+      ]);
 
-      // Enrich with video metadata
       const enrichedJobs = await Promise.all(
         jobs.map(async (job) => {
           const video = await embedVideoCollection.findOne({
@@ -1346,15 +1347,12 @@ export class MongoDBConnector {
           return {
             ...job,
             _id: job._id?.toString(),
-            video: video ? {
-              ...video,
-              _id: video._id?.toString()
-            } : null
+            video: video ? { ...video, _id: video._id?.toString() } : null
           };
         })
       );
 
-      return enrichedJobs;
+      return { jobs: enrichedJobs, total };
     } catch (error) {
       logger.error('Failed to fetch embed jobs', error);
       throw error;
@@ -1401,8 +1399,9 @@ export class MongoDBConnector {
           status: 'failed'
         }),
 
-        // Jobs per encoder
+        // Jobs per encoder — today only
         embedJobsCollection.aggregate([
+          { $match: { createdAt: { $gte: today } } },
           {
             $group: {
               _id: '$assignedWorker',
@@ -1414,10 +1413,11 @@ export class MongoDBConnector {
           }
         ]).toArray(),
 
-        // Average encoding time (for completed jobs)
+        // Average encoding time — today's completed jobs only
         embedJobsCollection.aggregate([
           {
             $match: {
+              createdAt: { $gte: today },
               status: 'completed',
               assignedAt: { $exists: true },
               webhookReceivedAt: { $exists: true }
@@ -1439,10 +1439,13 @@ export class MongoDBConnector {
         ]).toArray()
       ]);
 
+      const processingNow = await embedJobsCollection.countDocuments({ status: 'processing' });
+
       return {
         totalToday,
         completedToday,
         failedToday,
+        processingNow,
         encoderDistribution: encoderDistribution.map(e => ({
           encoder: e._id,
           count: e.count
@@ -1451,6 +1454,121 @@ export class MongoDBConnector {
       };
     } catch (error) {
       logger.error('Failed to fetch embed job stats', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Get all embed encoders from the threespeak encoder registry
+   * Returns a map of name -> hiveAccount for quick lookup
+   */
+  async getEmbedEncoderMap(): Promise<Map<string, string>> {
+    try {
+      if (!this.client) {
+        throw new Error('Not connected to MongoDB');
+      }
+      const threespeakDb = this.client.db('threespeak');
+      const encodersCollection = threespeakDb.collection('embed-encoders');
+      const encoders = await encodersCollection.find({}).toArray();
+
+      const map = new Map<string, string>();
+      for (const enc of encoders) {
+        if (enc.name && enc.hiveAccount) {
+          map.set(enc.name, enc.hiveAccount);
+        }
+        if (enc.displayName && enc.hiveAccount) {
+          map.set(enc.displayName, enc.hiveAccount);
+        }
+      }
+      return map;
+    } catch (error) {
+      logger.error('Failed to fetch embed encoder map', error);
+      return new Map();
+    }
+  }
+
+  /**
+   * Get historical embed job analytics aggregated by day
+   * @param days Number of days to look back
+   */
+  async getEmbedJobAnalytics(days: number = 30) {
+    try {
+      if (!this.client) {
+        throw new Error('Not connected to MongoDB');
+      }
+      const threespeakDb = this.client.db('threespeak');
+      const embedJobsCollection = threespeakDb.collection('embed-jobs');
+
+      const since = new Date();
+      since.setDate(since.getDate() - days);
+
+      const dailyResults = await embedJobsCollection.aggregate([
+        { $match: { createdAt: { $gte: since } } },
+        {
+          $group: {
+            _id: {
+              $dateToString: { format: '%Y-%m-%d', date: '$createdAt' }
+            },
+            total: { $sum: 1 },
+            completed: {
+              $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] }
+            },
+            failed: {
+              $sum: { $cond: [{ $eq: ['$status', 'failed'] }, 1, 0] }
+            }
+          }
+        },
+        { $sort: { _id: 1 } }
+      ]).toArray();
+
+      const encoderResults = await embedJobsCollection.aggregate([
+        { $match: { createdAt: { $gte: since } } },
+        {
+          $group: {
+            _id: '$assignedWorker',
+            count: { $sum: 1 }
+          }
+        },
+        { $sort: { count: -1 } }
+      ]).toArray();
+
+      const avgTimeResult = await embedJobsCollection.aggregate([
+        {
+          $match: {
+            createdAt: { $gte: since },
+            status: 'completed',
+            assignedAt: { $exists: true },
+            webhookReceivedAt: { $exists: true }
+          }
+        },
+        {
+          $project: {
+            duration: { $subtract: ['$webhookReceivedAt', '$assignedAt'] }
+          }
+        },
+        {
+          $group: {
+            _id: null,
+            avgDuration: { $avg: '$duration' }
+          }
+        }
+      ]).toArray();
+
+      return {
+        daily: dailyResults.map(d => ({
+          date: d._id,
+          total: d.total,
+          completed: d.completed,
+          failed: d.failed
+        })),
+        encoderDistribution: encoderResults.map(e => ({
+          encoder: e._id,
+          count: e.count
+        })),
+        avgEncodingTimeMs: avgTimeResult[0]?.avgDuration || 0
+      };
+    } catch (error) {
+      logger.error('Failed to fetch embed job analytics', error);
       throw error;
     }
   }

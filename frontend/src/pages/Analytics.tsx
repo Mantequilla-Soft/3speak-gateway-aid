@@ -1,179 +1,135 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   Box,
   Typography,
   Paper,
-  Grid,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
   Card,
   CardContent,
+  Grid,
   Button,
   CircularProgress,
   Alert,
-  ToggleButtonGroup,
-  ToggleButton,
+  Divider,
 } from '@mui/material';
 import { Refresh as RefreshIcon } from '@mui/icons-material';
-import {
-  LineChart,
-  Line,
-  BarChart,
-  Bar,
-  PieChart,
-  Pie,
-  Cell,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  Legend,
-  ResponsiveContainer,
-} from 'recharts';
-import { GatewayHealth } from '../components/GatewayHealth';
 
-interface DailyStatistics {
-  date: string;
-  videos_encoded: number;
-  by_encoder: Record<string, number>;
-  by_quality: Record<string, number>;
-  average_encoding_time: number;
-  success_rate: number;
-  total_encoding_time: number;
+interface EncoderEntry {
+  encoder: string;
+  hiveAccount: string | null;
+  count: number;
 }
 
-interface EncoderStats {
-  encoder_id: string;
-  encoder_name?: string;
-  jobs_completed: number;
-  average_encoding_time: number;
-  total_encoding_time: number;
-  success_rate: number;
+interface PeriodData {
+  encoderDistribution: EncoderEntry[];
+  avgEncodingTimeMs: number;
+  daily: { date: string; total: number; completed: number; failed: number }[];
 }
 
-const QUALITY_COLORS: Record<string, string> = {
-  '240p': '#8884d8',
-  '480p': '#82ca9d',
-  '720p': '#ffc658',
-  '1080p': '#ff8042',
-  'source': '#0088fe',
+interface AllPeriods {
+  today: PeriodData;
+  week: PeriodData;
+  month: PeriodData;
+}
+
+const formatDuration = (ms: number) => {
+  if (!ms) return '—';
+  const seconds = Math.floor(ms / 1000);
+  const minutes = Math.floor(seconds / 60);
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  if (minutes > 0) return `${minutes}m ${seconds % 60}s`;
+  return `${seconds}s`;
 };
 
+const sumPeriod = (data: PeriodData) => ({
+  total: data.daily.reduce((s, d) => s + d.total, 0),
+  completed: data.daily.reduce((s, d) => s + d.completed, 0),
+  failed: data.daily.reduce((s, d) => s + d.failed, 0),
+});
+
 export function Analytics() {
-  const [dailyStats, setDailyStats] = useState<DailyStatistics[]>([]);
-  const [encoderStats, setEncoderStats] = useState<EncoderStats[]>([]);
+  const [periods, setPeriods] = useState<AllPeriods | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [timeRange, setTimeRange] = useState<number>(30);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
 
-  const fetchAnalytics = async () => {
+  const fetchAnalytics = useCallback(async () => {
     try {
       setLoading(true);
       setError(null);
 
-      const [dailyResponse, encoderResponse] = await Promise.all([
-        fetch(`/api/statistics/daily?days=${timeRange}`),
-        fetch(`/api/statistics/encoders?days=${timeRange}`),
+      const [todayRes, weekRes, monthRes] = await Promise.all([
+        fetch('/api/statistics/embed-analytics?days=1'),
+        fetch('/api/statistics/embed-analytics?days=7'),
+        fetch('/api/statistics/embed-analytics?days=30'),
       ]);
 
-      const dailyData = await dailyResponse.json();
-      const encoderData = await encoderResponse.json();
+      const [todayData, weekData, monthData] = await Promise.all([
+        todayRes.json(),
+        weekRes.json(),
+        monthRes.json(),
+      ]);
 
-      if (dailyData.success) {
-        setDailyStats(dailyData.data);
+      if (todayData.success && weekData.success && monthData.success) {
+        setPeriods({
+          today: todayData.data,
+          week: weekData.data,
+          month: monthData.data,
+        });
+        setLastUpdated(new Date());
+      } else {
+        setError('Failed to load analytics');
       }
-
-      if (encoderData.success) {
-        setEncoderStats(encoderData.data);
-      }
-
-      setLastUpdated(new Date());
-    } catch (err) {
+    } catch {
       setError('Failed to load analytics data');
-      console.error('Error fetching analytics:', err);
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     fetchAnalytics();
-  }, [timeRange]);
+  }, [fetchAnalytics]);
 
-  const formatRelativeTime = (date: Date): string => {
-    const now = new Date();
-    const diff = now.getTime() - date.getTime();
-    const minutes = Math.floor(diff / 60000);
-    const hours = Math.floor(minutes / 60);
-
+  const formatRelativeTime = (date: Date) => {
+    const minutes = Math.floor((Date.now() - date.getTime()) / 60000);
     if (minutes < 1) return 'Just now';
     if (minutes < 60) return `${minutes}m ago`;
-    return `${hours}h ago`;
+    return `${Math.floor(minutes / 60)}h ago`;
   };
 
-  // Calculate KPIs
-  const totalVideos = dailyStats.reduce((sum, day) => sum + day.videos_encoded, 0);
-  const avgEncodingTime = dailyStats.length > 0
-    ? Math.round(dailyStats.reduce((sum, day) => sum + day.average_encoding_time, 0) / dailyStats.length)
-    : 0;
-  const totalEncodingHours = Math.round(
-    dailyStats.reduce((sum, day) => sum + day.total_encoding_time, 0) / 3600
-  );
-  const avgSuccessRate = dailyStats.length > 0
-    ? (dailyStats.reduce((sum, day) => sum + day.success_rate, 0) / dailyStats.length * 100).toFixed(1)
-    : '0.0';
+  // Build unified encoder list across all periods
+  const allEncoders = periods
+    ? [...new Set([
+        ...periods.month.encoderDistribution.map(e => e.encoder),
+      ])]
+    : [];
 
-  // Prepare quality distribution data
-  const qualityDistribution: Record<string, number> = {};
-  dailyStats.forEach(day => {
-    Object.entries(day.by_quality).forEach(([quality, count]) => {
-      qualityDistribution[quality] = (qualityDistribution[quality] || 0) + count;
-    });
-  });
+  const getCount = (dist: EncoderEntry[], encoderName: string) =>
+    dist.find(e => e.encoder === encoderName)?.count ?? 0;
 
-  const qualityChartData = Object.entries(qualityDistribution).map(([quality, count]) => ({
-    name: quality,
-    value: count,
-  }));
+  const getHiveAccount = (encoderName: string) =>
+    periods?.month.encoderDistribution.find(e => e.encoder === encoderName)?.hiveAccount ?? null;
 
-  // Format daily stats for line chart
-  const dailyChartData = [...dailyStats].reverse().map(day => ({
-    date: new Date(day.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
-    videos: day.videos_encoded,
-    avgTime: Math.round(day.average_encoding_time / 60), // Convert to minutes
-  }));
-
-  // Format encoder stats for bar chart
-  const encoderChartData = encoderStats
-    .sort((a, b) => b.jobs_completed - a.jobs_completed)
-    .slice(0, 10)
-    .map(encoder => ({
-      name: encoder.encoder_name || encoder.encoder_id.substring(0, 12),
-      jobs: encoder.jobs_completed,
-      avgTime: Math.round(encoder.average_encoding_time / 60), // Convert to minutes
-    }));
+  const todayTotals = periods ? sumPeriod(periods.today) : null;
+  const weekTotals = periods ? sumPeriod(periods.week) : null;
+  const monthTotals = periods ? sumPeriod(periods.month) : null;
 
   return (
     <Box>
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3 }}>
-        <Typography variant="h4">
-          Analytics & Insights
-        </Typography>
+        <Typography variant="h4">Analytics</Typography>
         <Box sx={{ display: 'flex', gap: 2, alignItems: 'center' }}>
           {lastUpdated && (
             <Typography variant="caption" color="text.secondary">
-              Last updated: {formatRelativeTime(lastUpdated)}
+              Updated {formatRelativeTime(lastUpdated)}
             </Typography>
           )}
-          <ToggleButtonGroup
-            value={timeRange}
-            exclusive
-            onChange={(_, value) => value && setTimeRange(value)}
-            size="small"
-          >
-            <ToggleButton value={7}>7d</ToggleButton>
-            <ToggleButton value={30}>30d</ToggleButton>
-            <ToggleButton value={90}>90d</ToggleButton>
-          </ToggleButtonGroup>
           <Button
             variant="outlined"
             startIcon={<RefreshIcon />}
@@ -191,168 +147,92 @@ export function Analytics() {
         </Alert>
       )}
 
-      {/* Gateway Health Monitor */}
-      <GatewayHealth />
-
       {loading ? (
         <Box sx={{ display: 'flex', justifyContent: 'center', py: 8 }}>
           <CircularProgress />
         </Box>
-      ) : (
+      ) : periods && (
         <>
-          {/* KPI Cards */}
-          <Grid container spacing={2} sx={{ mt: 2, mb: 4 }}>
-            <Grid item xs={12} sm={6} md={3}>
-              <Card>
-                <CardContent>
-                  <Typography color="textSecondary" variant="caption">
-                    Total Videos Encoded
-                  </Typography>
-                  <Typography variant="h4">
-                    {totalVideos.toLocaleString()}
-                  </Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    Last {timeRange} days
-                  </Typography>
-                </CardContent>
-              </Card>
-            </Grid>
-            <Grid item xs={12} sm={6} md={3}>
-              <Card>
-                <CardContent>
-                  <Typography color="textSecondary" variant="caption">
-                    Avg Encoding Time
-                  </Typography>
-                  <Typography variant="h4">
-                    {Math.round(avgEncodingTime / 60)}m
-                  </Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    Per video
-                  </Typography>
-                </CardContent>
-              </Card>
-            </Grid>
-            <Grid item xs={12} sm={6} md={3}>
-              <Card>
-                <CardContent>
-                  <Typography color="textSecondary" variant="caption">
-                    Success Rate
-                  </Typography>
-                  <Typography variant="h4" color="success.main">
-                    {avgSuccessRate}%
-                  </Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    Overall performance
-                  </Typography>
-                </CardContent>
-              </Card>
-            </Grid>
-            <Grid item xs={12} sm={6} md={3}>
-              <Card>
-                <CardContent>
-                  <Typography color="textSecondary" variant="caption">
-                    Total Encoding Time
-                  </Typography>
-                  <Typography variant="h4">
-                    {totalEncodingHours}h
-                  </Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    Cumulative hours
-                  </Typography>
-                </CardContent>
-              </Card>
-            </Grid>
+          {/* Summary totals */}
+          <Grid container spacing={2} sx={{ mb: 4 }}>
+            {[
+              { label: 'Today',      totals: todayTotals, avg: periods.today.avgEncodingTimeMs },
+              { label: 'This Week',  totals: weekTotals,  avg: periods.week.avgEncodingTimeMs  },
+              { label: 'This Month', totals: monthTotals, avg: periods.month.avgEncodingTimeMs },
+            ].map(({ label, totals, avg }) => (
+              <Grid item xs={12} md={4} key={label}>
+                <Card>
+                  <CardContent>
+                    <Typography variant="overline" sx={{ color: '#4a6180', display: 'block', mb: 2 }}>
+                      {label}
+                    </Typography>
+                    {[
+                      { key: 'Total',     val: totals?.total ?? 0,     color: '#e2eaf4' },
+                      { key: 'Completed', val: totals?.completed ?? 0, color: '#10b981' },
+                      { key: 'Failed',    val: totals?.failed ?? 0,    color: '#f43f5e' },
+                      { key: 'Avg Time',  val: formatDuration(avg),    color: '#f59e0b' },
+                    ].map(({ key, val, color }, i, arr) => (
+                      <Box key={key}>
+                        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', py: 1 }}>
+                          <Typography sx={{ fontSize: '0.75rem', color: '#4a6180', fontWeight: 500 }}>{key}</Typography>
+                          <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '1.1rem', fontWeight: 600, color }}>
+                            {val}
+                          </Typography>
+                        </Box>
+                        {i < arr.length - 1 && <Divider />}
+                      </Box>
+                    ))}
+                  </CardContent>
+                </Card>
+              </Grid>
+            ))}
           </Grid>
 
-          {/* Charts */}
-          <Grid container spacing={3}>
-            {/* Jobs Over Time */}
-            <Grid item xs={12} lg={8}>
-              <Paper sx={{ p: 3 }}>
-                <Typography variant="h6" gutterBottom>
-                  Encoding Activity Over Time
-                </Typography>
-                <ResponsiveContainer width="100%" height={300}>
-                  <LineChart data={dailyChartData}>
-                    <CartesianGrid strokeDasharray="3 3" />
-                    <XAxis dataKey="date" />
-                    <YAxis yAxisId="left" />
-                    <YAxis yAxisId="right" orientation="right" />
-                    <Tooltip />
-                    <Legend />
-                    <Line
-                      yAxisId="left"
-                      type="monotone"
-                      dataKey="videos"
-                      stroke="#8884d8"
-                      name="Videos Encoded"
-                      strokeWidth={2}
-                    />
-                    <Line
-                      yAxisId="right"
-                      type="monotone"
-                      dataKey="avgTime"
-                      stroke="#82ca9d"
-                      name="Avg Time (min)"
-                      strokeWidth={2}
-                    />
-                  </LineChart>
-                </ResponsiveContainer>
-              </Paper>
-            </Grid>
-
-            {/* Quality Distribution */}
-            <Grid item xs={12} lg={4}>
-              <Paper sx={{ p: 3 }}>
-                <Typography variant="h6" gutterBottom>
-                  Quality Distribution
-                </Typography>
-                <ResponsiveContainer width="100%" height={300}>
-                  <PieChart>
-                    <Pie
-                      data={qualityChartData}
-                      cx="50%"
-                      cy="50%"
-                      labelLine={false}
-                      label={(entry: any) => `${entry.name} (${((entry.value / totalVideos) * 100).toFixed(0)}%)`}
-                      outerRadius={80}
-                      fill="#8884d8"
-                      dataKey="value"
-                    >
-                      {qualityChartData.map((entry, index) => (
-                        <Cell
-                          key={`cell-${index}`}
-                          fill={QUALITY_COLORS[entry.name] || '#999'}
-                        />
-                      ))}
-                    </Pie>
-                    <Tooltip />
-                  </PieChart>
-                </ResponsiveContainer>
-              </Paper>
-            </Grid>
-
-            {/* Encoder Performance */}
-            <Grid item xs={12}>
-              <Paper sx={{ p: 3 }}>
-                <Typography variant="h6" gutterBottom>
-                  Top Encoder Performance
-                </Typography>
-                <ResponsiveContainer width="100%" height={300}>
-                  <BarChart data={encoderChartData}>
-                    <CartesianGrid strokeDasharray="3 3" />
-                    <XAxis dataKey="name" />
-                    <YAxis yAxisId="left" />
-                    <YAxis yAxisId="right" orientation="right" />
-                    <Tooltip />
-                    <Legend />
-                    <Bar yAxisId="left" dataKey="jobs" fill="#8884d8" name="Jobs Completed" />
-                    <Bar yAxisId="right" dataKey="avgTime" fill="#82ca9d" name="Avg Time (min)" />
-                  </BarChart>
-                </ResponsiveContainer>
-              </Paper>
-            </Grid>
-          </Grid>
+          {/* Per-encoder breakdown */}
+          {allEncoders.length > 0 && (
+            <Paper>
+              <Box sx={{ px: 2.5, pt: 2.5, pb: 1.5 }}>
+                <Typography variant="overline" sx={{ color: '#4a6180' }}>Encoder Breakdown</Typography>
+              </Box>
+              <TableContainer sx={{ overflowX: 'auto' }}>
+                <Table size="small">
+                  <TableHead>
+                    <TableRow>
+                      <TableCell>Encoder</TableCell>
+                      <TableCell align="right">Today</TableCell>
+                      <TableCell align="right" sx={{ display: { xs: 'none', sm: 'table-cell' } }}>This Week</TableCell>
+                      <TableCell align="right">This Month</TableCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
+                    {allEncoders.map(encoderName => {
+                      const hiveAccount = getHiveAccount(encoderName);
+                      const todayCount = getCount(periods.today.encoderDistribution, encoderName);
+                      const weekCount = getCount(periods.week.encoderDistribution, encoderName);
+                      const monthCount = getCount(periods.month.encoderDistribution, encoderName);
+                      return (
+                        <TableRow key={encoderName} hover>
+                          <TableCell>
+                            <Typography variant="body2" fontWeight="medium">
+                              {hiveAccount ? `@${hiveAccount}` : encoderName}
+                            </Typography>
+                            {hiveAccount && (
+                              <Typography variant="caption" color="text.secondary">
+                                {encoderName}
+                              </Typography>
+                            )}
+                          </TableCell>
+                          <TableCell align="right">{todayCount || '—'}</TableCell>
+                          <TableCell align="right" sx={{ display: { xs: 'none', sm: 'table-cell' } }}>{weekCount || '—'}</TableCell>
+                          <TableCell align="right">{monthCount || '—'}</TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </TableContainer>
+            </Paper>
+          )}
         </>
       )}
     </Box>

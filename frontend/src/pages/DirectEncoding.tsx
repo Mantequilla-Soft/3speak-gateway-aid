@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   Box,
   Typography,
@@ -13,6 +13,7 @@ import {
   Alert,
   CircularProgress,
   Grid,
+  Pagination,
   Card,
   CardContent,
   Tooltip,
@@ -38,6 +39,7 @@ import {
   Refresh
 } from '@mui/icons-material';
 import { useAuth } from '../contexts/AuthContext';
+import { EmbedServiceHealth } from '../components/GatewayHealthLED';
 
 interface EmbedJob {
   _id: string;
@@ -45,6 +47,7 @@ interface EmbedJob {
   permlink: string;
   status: 'completed' | 'failed' | 'processing';
   assignedWorker: string;
+  encoderHiveAccount: string | null;
   encoderJobId: string;
   assignedAt: string;
   attemptCount: number;
@@ -75,16 +78,56 @@ interface Stats {
   totalToday: number;
   completedToday: number;
   failedToday: number;
-  encoderDistribution: Array<{ encoder: string; count: number }>;
+  processingNow: number;
+  onlineEncoders: number;
+  encoderDistribution: Array<{ encoder: string; hiveAccount: string | null; count: number }>;
   avgEncodingTimeMs: number;
 }
 
+function LoadMeter({ processingNow, onlineEncoders }: { processingNow: number; onlineEncoders: number }) {
+  const ratio = onlineEncoders > 0 ? processingNow / onlineEncoders : 0;
+
+  let color: string;
+  let ledClass: string;
+  let label: string;
+
+  if (onlineEncoders === 0) {
+    color = '#4a6180'; ledClass = ''; label = 'No Encoders';
+  } else if (ratio <= 2) {
+    color = '#10b981'; ledClass = 'led-online'; label = 'Healthy';
+  } else if (ratio <= 4) {
+    color = '#f59e0b'; ledClass = 'led-cyan';   label = 'Busy';
+  } else {
+    color = '#f97316'; ledClass = 'led-offline'; label = 'Heavy Load';
+  }
+
+  return (
+    <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, px: 2.5, py: 1.5, border: '1px solid #1a2d45', borderRadius: '8px', backgroundColor: '#0c1525' }}>
+      <Box className={ledClass} sx={{ width: 10, height: 10, borderRadius: '50%', backgroundColor: color, flexShrink: 0 }} />
+      <Box>
+        <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.65rem', fontWeight: 600, color, letterSpacing: '0.1em', textTransform: 'uppercase', lineHeight: 1.2 }}>
+          {label}
+        </Typography>
+        <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.6rem', color: '#4a6180', lineHeight: 1.2 }}>
+          {processingNow} active · {onlineEncoders} encoder{onlineEncoders !== 1 ? 's' : ''}
+        </Typography>
+      </Box>
+    </Box>
+  );
+}
+
+const PAGE_SIZE = 30;
+
 export function DirectEncoding() {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, authHeader } = useAuth();
   const [jobs, setJobs] = useState<EmbedJob[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [totalJobs, setTotalJobs] = useState(0);
+  const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
   const [redispatchDialog, setRedispatchDialog] = useState<{ open: boolean; job: EmbedJob | null }>({
     open: false,
     job: null
@@ -95,16 +138,10 @@ export function DirectEncoding() {
     severity: 'success'
   });
 
-  useEffect(() => {
-    fetchData();
-    const interval = setInterval(fetchData, 10000); // Refresh every 10s
-    return () => clearInterval(interval);
-  }, []);
-
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     try {
       const [jobsResponse, statsResponse] = await Promise.all([
-        fetch('/api/direct-encoding/jobs'),
+        fetch(`/api/direct-encoding/jobs?page=${page}&limit=${PAGE_SIZE}`),
         fetch('/api/direct-encoding/stats')
       ]);
 
@@ -117,19 +154,30 @@ export function DirectEncoding() {
 
       if (jobsData.success) {
         setJobs(jobsData.data);
+        if (jobsData.pagination) {
+          setTotalPages(jobsData.pagination.totalPages);
+          setTotalJobs(jobsData.pagination.total);
+        }
       }
 
       if (statsData.success) {
         setStats(statsData.data);
       }
 
+      setLastRefreshed(new Date());
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unknown error');
     } finally {
       setLoading(false);
     }
-  };
+  }, [page]);
+
+  useEffect(() => {
+    fetchData();
+    const interval = setInterval(fetchData, 10000);
+    return () => clearInterval(interval);
+  }, [fetchData]);
 
   const formatDuration = (ms: number) => {
     const seconds = Math.floor(ms / 1000);
@@ -199,7 +247,7 @@ export function DirectEncoding() {
         `/api/direct-encoding/jobs/${job.owner}/${job.permlink}/redispatch`,
         {
           method: 'POST',
-          credentials: 'include' // Include auth cookies
+          headers: authHeader ? { Authorization: authHeader } : {}
         }
       );
 
@@ -243,9 +291,20 @@ export function DirectEncoding() {
 
   return (
     <Box>
-      <Typography variant="h4" gutterBottom>
-        Direct Encoding
-      </Typography>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 2, mb: 2 }}>
+        <Box>
+          <Typography variant="h4">Encoding Jobs</Typography>
+          {lastRefreshed && (
+            <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.62rem', color: '#4a6180', mt: 0.25 }}>
+              updated {lastRefreshed.toLocaleTimeString()} · auto-refresh 10s
+            </Typography>
+          )}
+        </Box>
+        <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap' }}>
+          {stats && <LoadMeter processingNow={stats.processingNow} onlineEncoders={stats.onlineEncoders} />}
+          <EmbedServiceHealth />
+        </Box>
+      </Box>
 
       {error && (
         <Alert severity="error" sx={{ mb: 2 }}>
@@ -256,83 +315,60 @@ export function DirectEncoding() {
       {/* Stats Cards */}
       {stats && (
         <Grid container spacing={2} sx={{ mb: 3 }}>
-          <Grid item xs={12} sm={6} md={3}>
-            <Card>
-              <CardContent>
-                <Stack direction="row" alignItems="center" spacing={1}>
-                  <VideoLibrary color="primary" />
-                  <Typography variant="h6">{stats.totalToday}</Typography>
-                </Stack>
-                <Typography variant="body2" color="text.secondary">
-                  Jobs Today
-                </Typography>
-              </CardContent>
-            </Card>
-          </Grid>
-
-          <Grid item xs={12} sm={6} md={3}>
-            <Card>
-              <CardContent>
-                <Stack direction="row" alignItems="center" spacing={1}>
-                  <CheckCircle color="success" />
-                  <Typography variant="h6">{stats.completedToday}</Typography>
-                </Stack>
-                <Typography variant="body2" color="text.secondary">
-                  Completed Today
-                </Typography>
-              </CardContent>
-            </Card>
-          </Grid>
-
-          <Grid item xs={12} sm={6} md={3}>
-            <Card>
-              <CardContent>
-                <Stack direction="row" alignItems="center" spacing={1}>
-                  <ErrorIcon color="error" />
-                  <Typography variant="h6">{stats.failedToday}</Typography>
-                </Stack>
-                <Typography variant="body2" color="text.secondary">
-                  Failed Today
-                </Typography>
-              </CardContent>
-            </Card>
-          </Grid>
-
-          <Grid item xs={12} sm={6} md={3}>
-            <Card>
-              <CardContent>
-                <Stack direction="row" alignItems="center" spacing={1}>
-                  <Speed color="info" />
-                  <Typography variant="h6">
-                    {formatDuration(stats.avgEncodingTimeMs)}
+          {[
+            { label: 'Jobs Today',       value: stats.totalToday,                        color: '#22d3ee', icon: <VideoLibrary sx={{ color: '#22d3ee', fontSize: 18 }} /> },
+            { label: 'Completed',         value: stats.completedToday,                    color: '#10b981', icon: <CheckCircle sx={{ color: '#10b981', fontSize: 18 }} /> },
+            { label: 'Failed',            value: stats.failedToday,                       color: '#f43f5e', icon: <ErrorIcon sx={{ color: '#f43f5e', fontSize: 18 }} /> },
+            { label: 'Avg Encoding Time', value: formatDuration(stats.avgEncodingTimeMs), color: '#f59e0b', icon: <Speed sx={{ color: '#f59e0b', fontSize: 18 }} /> },
+          ].map(({ label, value, color, icon }) => (
+            <Grid item xs={12} sm={6} md={3} key={label}>
+              <Card>
+                <CardContent>
+                  <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 1 }}>
+                    {icon}
+                    <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.65rem', fontWeight: 600, letterSpacing: '0.1em', color: '#4a6180', textTransform: 'uppercase' }}>
+                      {label}
+                    </Typography>
+                  </Stack>
+                  <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '2rem', fontWeight: 600, color, lineHeight: 1 }}>
+                    {value}
                   </Typography>
-                </Stack>
-                <Typography variant="body2" color="text.secondary">
-                  Avg Encoding Time
-                </Typography>
-              </CardContent>
-            </Card>
-          </Grid>
+                </CardContent>
+              </Card>
+            </Grid>
+          ))}
         </Grid>
       )}
 
       {/* Encoder Distribution */}
       {stats && stats.encoderDistribution.length > 0 && (
-        <Paper sx={{ p: 2, mb: 3 }}>
-          <Typography variant="h6" gutterBottom>
+        <Paper sx={{ p: 2.5, mb: 3 }}>
+          <Typography variant="overline" sx={{ color: '#4a6180', mb: 1.5, display: 'block' }}>
             Encoder Workload
           </Typography>
-          <Stack direction="row" spacing={2} flexWrap="wrap">
+          <Stack direction="row" spacing={1.5} flexWrap="wrap" useFlexGap>
             {stats.encoderDistribution.map((item) => (
-              <Chip
+              <Box
                 key={item.encoder}
-                label={`${item.encoder}: ${item.count}`}
-                sx={{ 
-                  backgroundColor: getEncoderColor(item.encoder), 
-                  color: 'white',
-                  fontWeight: 'bold'
+                sx={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 1,
+                  px: 1.5,
+                  py: 0.75,
+                  border: '1px solid #1a2d45',
+                  borderRadius: '6px',
+                  backgroundColor: '#111e30',
                 }}
-              />
+              >
+                <Box sx={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: getEncoderColor(item.encoder), boxShadow: `0 0 6px ${getEncoderColor(item.encoder)}` }} />
+                <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.72rem', color: '#e2eaf4' }}>
+                  @{item.hiveAccount || item.encoder}
+                </Typography>
+                <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.72rem', color: '#4a6180' }}>
+                  {item.count}
+                </Typography>
+              </Box>
             ))}
           </Stack>
         </Paper>
@@ -344,20 +380,24 @@ export function DirectEncoding() {
       </Alert>
 
       {/* Jobs Table */}
-      <TableContainer component={Paper}>
-        <Table>
+      {/* Column visibility:
+          xs  (mobile):  Owner, Status, Encoder, Errors, Actions
+          sm  (tablet):  + Video ID, Progress, Enc.Time
+          md  (desktop): + Stage, Source App, Size, Views            */}
+      <TableContainer component={Paper} sx={{ overflowX: 'auto' }}>
+        <Table sx={{ minWidth: { xs: 'unset', sm: 640 } }}>
           <TableHead>
             <TableRow>
               <TableCell>Owner</TableCell>
-              <TableCell>Video ID</TableCell>
+              <TableCell sx={{ display: { xs: 'none', sm: 'table-cell' } }}>Video ID</TableCell>
               <TableCell>Status</TableCell>
-              <TableCell>Progress</TableCell>
-              <TableCell>Stage</TableCell>
+              <TableCell sx={{ display: { xs: 'none', sm: 'table-cell' } }}>Progress</TableCell>
+              <TableCell sx={{ display: { xs: 'none', md: 'table-cell' } }}>Stage</TableCell>
               <TableCell>Encoder</TableCell>
-              <TableCell>Source App</TableCell>
-              <TableCell>Size</TableCell>
-              <TableCell>Encoding Time</TableCell>
-              <TableCell>Views</TableCell>
+              <TableCell sx={{ display: { xs: 'none', md: 'table-cell' } }}>Source App</TableCell>
+              <TableCell sx={{ display: { xs: 'none', md: 'table-cell' } }}>Size</TableCell>
+              <TableCell sx={{ display: { xs: 'none', sm: 'table-cell' } }}>Enc. Time</TableCell>
+              <TableCell sx={{ display: { xs: 'none', md: 'table-cell' } }}>Views</TableCell>
               <TableCell>Errors</TableCell>
               {isAuthenticated && <TableCell align="center">Actions</TableCell>}
             </TableRow>
@@ -365,85 +405,79 @@ export function DirectEncoding() {
           <TableBody>
             {jobs.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={isAuthenticated ? 12 : 11} align="center">
+                <TableCell colSpan={12} align="center">
                   No jobs found
                 </TableCell>
               </TableRow>
             ) : (
               jobs.map((job) => (
                 <TableRow key={job._id} hover>
-                  <TableCell>{job.owner}</TableCell>
                   <TableCell>
+                    <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.78rem' }}>
+                      {job.owner}
+                    </Typography>
+                  </TableCell>
+                  <TableCell sx={{ display: { xs: 'none', sm: 'table-cell' }, maxWidth: 160 }}>
                     {job.video?.processed && job.video?.embed_url ? (
                       <Link
                         href={`https://snapie.io/${job.video.embed_url}`}
                         target="_blank"
                         rel="noopener noreferrer"
+                        sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.72rem' }}
                       >
-                        {job.permlink}
+                        {job.permlink.length > 24 ? job.permlink.slice(0, 24) + '…' : job.permlink}
                       </Link>
                     ) : (
-                      <Typography variant="body2" color="text.secondary">
-                        {job.permlink}
+                      <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.72rem', color: '#4a6180', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {job.permlink.length > 24 ? job.permlink.slice(0, 24) + '…' : job.permlink}
                       </Typography>
                     )}
                     {job.video?.short && (
-                      <Chip label="Short" size="small" sx={{ ml: 1 }} />
+                      <Chip label="Short" size="small" sx={{ ml: 0.5, height: 16, fontSize: '0.6rem' }} />
                     )}
                   </TableCell>
                   <TableCell>{getStatusChip(job)}</TableCell>
-                  <TableCell>
+                  <TableCell sx={{ display: { xs: 'none', sm: 'table-cell' } }}>
                     {job.encodingProgress !== null && job.encodingProgress !== undefined ? (
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 120 }}>
-                        <LinearProgress
-                          variant="determinate"
-                          value={job.encodingProgress}
-                          sx={{ flexGrow: 1 }}
-                        />
-                        <Typography variant="caption">
-                          {job.encodingProgress}%
-                        </Typography>
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 100 }}>
+                        <LinearProgress variant="determinate" value={job.encodingProgress} sx={{ flexGrow: 1 }} />
+                        <Typography variant="caption">{job.encodingProgress}%</Typography>
                       </Box>
                     ) : (
-                      <Typography variant="body2" color="text.secondary">N/A</Typography>
+                      <Typography variant="body2" color="text.secondary">—</Typography>
                     )}
                   </TableCell>
-                  <TableCell>
-                    {job.encodingStage ? (
-                      <Typography variant="body2">{job.encodingStage}</Typography>
-                    ) : (
-                      <Typography variant="body2" color="text.secondary">N/A</Typography>
-                    )}
+                  <TableCell sx={{ display: { xs: 'none', md: 'table-cell' } }}>
+                    <Typography variant="body2" color={job.encodingStage ? 'text.primary' : 'text.secondary'}>
+                      {job.encodingStage || '—'}
+                    </Typography>
                   </TableCell>
                   <TableCell>
                     <Chip
-                      label={job.assignedWorker}
+                      label={job.encoderHiveAccount ? `@${job.encoderHiveAccount}` : job.assignedWorker}
                       size="small"
-                      sx={{
-                        backgroundColor: getEncoderColor(job.assignedWorker),
-                        color: 'white'
-                      }}
+                      sx={{ backgroundColor: getEncoderColor(job.assignedWorker), color: 'white', fontFamily: "'JetBrains Mono', monospace", fontSize: '0.65rem' }}
                     />
                   </TableCell>
-                  <TableCell>
-                    {job.video?.frontend_app ? (
-                      <Chip label={job.video.frontend_app} size="small" variant="outlined" />
-                    ) : (
-                      <Typography variant="body2" color="text.secondary">-</Typography>
-                    )}
+                  <TableCell sx={{ display: { xs: 'none', md: 'table-cell' } }}>
+                    {job.video?.frontend_app
+                      ? <Chip label={job.video.frontend_app} size="small" variant="outlined" />
+                      : <Typography variant="body2" color="text.secondary">—</Typography>}
                   </TableCell>
-                  <TableCell>{formatFileSize(job.video?.size)}</TableCell>
-                  <TableCell>
-                    {getEncodingTime(job) || (
-                      <Typography variant="body2" color="text.secondary">-</Typography>
-                    )}
+                  <TableCell sx={{ display: { xs: 'none', md: 'table-cell' } }}>
+                    <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.72rem' }}>
+                      {formatFileSize(job.video?.size)}
+                    </Typography>
                   </TableCell>
-                  <TableCell>
-                    {job.video?.views !== undefined ? (
-                      job.video.views
-                    ) : (
-                      <Typography variant="body2" color="text.secondary">-</Typography>
-                    )}
+                  <TableCell sx={{ display: { xs: 'none', sm: 'table-cell' } }}>
+                    <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.72rem', color: '#4a6180' }}>
+                      {getEncodingTime(job) || '—'}
+                    </Typography>
+                  </TableCell>
+                  <TableCell sx={{ display: { xs: 'none', md: 'table-cell' } }}>
+                    <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.72rem' }}>
+                      {job.video?.views ?? '—'}
+                    </Typography>
                   </TableCell>
                   <TableCell>
                     {job.lastError ? (
@@ -451,7 +485,7 @@ export function DirectEncoding() {
                         <Warning color="warning" fontSize="small" sx={{ cursor: 'pointer' }} />
                       </Tooltip>
                     ) : (
-                      <Typography variant="body2" color="text.secondary">-</Typography>
+                      <Typography variant="body2" color="text.secondary">—</Typography>
                     )}
                   </TableCell>
                   {isAuthenticated && (
@@ -476,6 +510,44 @@ export function DirectEncoding() {
           </TableBody>
         </Table>
       </TableContainer>
+
+      {/* Pagination */}
+      {totalPages > 1 && (
+        <Box
+          sx={{
+            display: 'flex',
+            flexDirection: { xs: 'column', sm: 'row' },
+            justifyContent: 'space-between',
+            alignItems: { xs: 'center', sm: 'center' },
+            gap: 1,
+            px: 2,
+            py: 1.5,
+            borderTop: '1px solid #1a2d45',
+            backgroundColor: '#0c1525',
+            borderRadius: '0 0 8px 8px',
+          }}
+        >
+          <Typography sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.68rem', color: '#4a6180' }}>
+            {((page - 1) * PAGE_SIZE) + 1}–{Math.min(page * PAGE_SIZE, totalJobs)} of {totalJobs} jobs
+          </Typography>
+          <Pagination
+            count={totalPages}
+            page={page}
+            onChange={(_, value) => setPage(value)}
+            size="small"
+            sx={{
+              '& .MuiPaginationItem-root': {
+                fontFamily: "'JetBrains Mono', monospace",
+                fontSize: '0.72rem',
+                color: '#4a6180',
+                border: '1px solid #1a2d45',
+                '&:hover': { borderColor: '#22d3ee', color: '#22d3ee', backgroundColor: 'rgba(34,211,238,0.06)' },
+                '&.Mui-selected': { backgroundColor: 'rgba(34,211,238,0.12)', borderColor: '#22d3ee', color: '#22d3ee' },
+              },
+            }}
+          />
+        </Box>
+      )}
 
       {/* Redispatch Confirmation Dialog */}
       <Dialog open={redispatchDialog.open} onClose={handleRedispatchCancel}>

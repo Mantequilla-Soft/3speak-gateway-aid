@@ -9,18 +9,17 @@ import dotenv from 'dotenv';
 import { logger } from './utils/logger';
 import { config } from './config/index';
 import { MongoDBConnector } from './services/mongodb';
-import { GatewayMonitor } from './services/gateway';
 import { SQLiteManager } from './services/sqlite';
 import { WebSocketManager } from './services/websocket';
 import { AidTimeoutMonitor } from './services/aid-timeout-monitor';
 import { VideoHealerService } from './services/video-healer';
 
 // Routes
-import jobsRouter from './routes/jobs';
 import encodersRouter from './routes/encoders';
 import statisticsRouter from './routes/statistics';
 import aidRouter from './routes/aid';
 import directEncodingRouter from './routes/direct-encoding';
+import healthRouter from './routes/health';
 
 // Load environment variables
 dotenv.config();
@@ -33,7 +32,6 @@ class GatewayMonitorServer {
   
   // Services
   private mongodb!: MongoDBConnector;
-  private gatewayMonitor!: GatewayMonitor;
   private sqliteManager!: SQLiteManager;
   private aidTimeoutMonitor!: AidTimeoutMonitor;
   private videoHealer!: VideoHealerService;
@@ -52,7 +50,6 @@ class GatewayMonitorServer {
 
   private initializeServices(): void {
     this.mongodb = MongoDBConnector.getInstance();
-    this.gatewayMonitor = new GatewayMonitor();
     this.sqliteManager = SQLiteManager.getInstance(config.sqlite.path);
     this.wsManager = new WebSocketManager(this.wsServer);
     this.aidTimeoutMonitor = AidTimeoutMonitor.getInstance();
@@ -95,10 +92,10 @@ class GatewayMonitorServer {
     });
 
     // API routes
-    this.app.use('/api/jobs', jobsRouter);
+    this.app.use('/api/health', healthRouter);
     this.app.use('/api/encoders', encodersRouter);
     this.app.use('/api/statistics', statisticsRouter);
-    this.app.use('/aid', aidRouter); // Gateway Aid Fallback System routes
+    this.app.use('/aid', aidRouter);
     this.app.use('/api/direct-encoding', directEncodingRouter);
 
     // 404 handler

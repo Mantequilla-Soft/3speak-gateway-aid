@@ -1,19 +1,16 @@
 import { Router } from 'express';
 import { MongoDBConnector } from '../services/mongodb';
 import { SQLiteManager } from '../services/sqlite';
-import { GatewayMonitor } from '../services/gateway';
 import { EncoderLookupService } from '../services/encoder-lookup';
 import { DiscordWebhookService } from '../services/discord-webhook';
 import { logger } from '../utils/logger';
 import { ApiResponse, DailyStatistics, PerformanceAnalytics } from '../types/index';
-import { config } from '../config/index';
 
 const router = Router();
 
 // Services will be initialized lazily to avoid startup issues
 let mongodb: MongoDBConnector;
 let sqliteManager: SQLiteManager;
-let gatewayMonitor: GatewayMonitor | null = null;
 let encoderLookup: EncoderLookupService;
 let discordWebhook: DiscordWebhookService;
 
@@ -25,13 +22,6 @@ const getServices = () => {
     discordWebhook = new DiscordWebhookService();
   }
   return { mongodb, sqliteManager, encoderLookup, discordWebhook };
-};
-
-const getGatewayMonitor = () => {
-  if (!gatewayMonitor) {
-    gatewayMonitor = new GatewayMonitor();
-  }
-  return gatewayMonitor;
 };
 
 /**
@@ -293,267 +283,43 @@ router.post('/record', async (req, res) => {
 });
 
 /**
- * GET /api/statistics/gateway-health
- * Get current gateway health status
+ * GET /api/statistics/embed-analytics
+ * Get historical embed job analytics by day
  */
-router.get('/gateway-health', async (req, res) => {
+router.get('/embed-analytics', async (req, res) => {
   try {
-    logger.info('Checking gateway health status');
-    
-    const healthStatus = await getGatewayMonitor().getDetailedHealthStatus();
-    
-    const response: ApiResponse = {
-      success: true,
-      data: {
-        ...healthStatus,
-        gatewayUrl: config.gateway.baseUrl
-      }
-    };
+    const { mongodb } = getServices();
+    const days = Math.min(parseInt(req.query.days as string) || 30, 365);
 
-    res.json(response);
-  } catch (error) {
-    logger.error('Error getting gateway health status', error);
-    const response: ApiResponse = {
-      success: false,
-      error: 'Failed to get gateway health status',
-      data: {
-        isOnline: false,
-        responseTime: 0,
-        lastCheck: new Date(),
-        error: 'Health check failed',
-        gatewayUrl: config.gateway.baseUrl
-      }
-    };
-    res.status(500).json(response);
-  }
-});
-
-/**
- * GET /api/statistics/gateway-comprehensive
- * Perform comprehensive gateway test including authentication
- */
-router.get('/gateway-comprehensive', async (req, res) => {
-  try {
-    logger.info('Starting comprehensive gateway health check');
-    
-    const comprehensiveResult = await getGatewayMonitor().performComprehensiveHealthCheck();
-    
-    const response: ApiResponse = {
-      success: true,
-      data: {
-        ...comprehensiveResult,
-        gatewayUrl: config.gateway.baseUrl,
-        timestamp: new Date()
-      }
-    };
-
-    res.json(response);
-  } catch (error) {
-    logger.error('Error performing comprehensive gateway check', error);
-    const response: ApiResponse = {
-      success: false,
-      error: 'Failed to perform comprehensive gateway check'
-    };
-    res.status(500).json(response);
-  }
-});
-
-/**
- * GET /api/statistics/dashboard
- * Get all dashboard data in one request
- */
-router.get('/dashboard', async (req, res) => {
-  try {
-    const { mongodb, encoderLookup, discordWebhook } = getServices();
-    logger.debug('Fetching dashboard data from MongoDB');
-    
-    // Get all dashboard data in parallel
-    const [
-      availableJobs,
-      jobsInProgress,
-      jobsCompletedToday,
-      recentJobs,
-      activeEncodersCount,
-      lastCompletedJobs,
-      gatewayHealthStatus,
-      performanceMetrics,
-      gatewayHealthScoreData
-    ] = await Promise.all([
-      mongodb.getAvailableJobs(),
-      mongodb.getActiveJobs(),
-      mongodb.getJobsCompletedToday(),
-      mongodb.getRecentJobs(),
-      mongodb.getActiveEncodersCount(),
-      mongodb.getLastCompletedJobs(10),
-      getGatewayMonitor().getDetailedHealthStatus().catch(() => ({ isOnline: false })),
-      mongodb.getPerformanceMetrics(),
-      mongodb.getGatewayHealthScore()
+    const [analytics, encoderMap] = await Promise.all([
+      mongodb.getEmbedJobAnalytics(days),
+      mongodb.getEmbedEncoderMap()
     ]);
 
-    // Calculate Gateway Health
-    let gatewayHealth: 'healthy' | 'faulty' | 'dead' = 'healthy';
-    
-    // First check: Is gateway API responding?
-    if (!gatewayHealthStatus.isOnline) {
-      gatewayHealth = 'dead';
-    } 
-    // Second check: If responding, check last completed job
-    else if (lastCompletedJobs.length > 0) {
-      const mostRecentJob = lastCompletedJobs[0];
-      
-      if (mostRecentJob.result?.message?.includes('Force processed')) {
-        gatewayHealth = 'faulty';
-      } else {
-        gatewayHealth = 'healthy';
-      }
-    }
-    // If gateway is online but no completed jobs exist, assume healthy
-    else {
-      gatewayHealth = 'healthy';
-    }
-
-    // Helper function to format relative time
-    const formatRelativeTime = (date: Date): string => {
-      const now = new Date();
-      const diffMs = now.getTime() - date.getTime();
-      const diffMins = Math.floor(diffMs / (1000 * 60));
-      const diffHours = Math.floor(diffMins / 60);
-      const diffDays = Math.floor(diffHours / 24);
-
-      if (diffMins < 1) return 'Just now';
-      if (diffMins < 60) return `${diffMins}m ago`;
-      if (diffHours < 24) return `${diffHours}h ago`;
-      return `${diffDays}d ago`;
-    };
-
-    // Calculate workload metrics
-    const now = new Date();
-    const twentyMinutesAgo = new Date(now.getTime() - (20 * 60 * 1000));
-    
-    // Count active jobs (unassigned, running, assigned)
-    const activeJobs = availableJobs.length + jobsInProgress.length;
-    
-    // Check for old unassigned jobs
-    const oldUnassignedJobs = availableJobs.filter(job => 
-      new Date(job.created_at) < twentyMinutesAgo
-    );
-    
-    // Calculate workload ratio and zone
-    let workloadRatio = activeEncodersCount > 0 ? activeJobs / activeEncodersCount : 0;
-    let workloadZone: 'green' | 'yellow' | 'red' = 'green';
-    let oldJobsDetected = oldUnassignedJobs.length > 0;
-    
-    // Auto-red if old jobs and no encoders
-    if (oldJobsDetected && activeEncodersCount === 0) {
-      workloadZone = 'red';
-      workloadRatio = 999; // Indicate critical state
-    } else if (workloadRatio >= 5) {
-      workloadZone = 'red';
-    } else if (workloadRatio >= 3) {
-      workloadZone = 'yellow';
-    }
-
-    // Get unique encoder DIDs from recent jobs
-    const encoderDids = [...new Set(recentJobs
-      .map(job => job.assigned_to || job.encoder_id)
-      .filter((did): did is string => Boolean(did))
-    )];
-
-    // Fetch encoder information for all unique DIDs
-    const encoderInfoMap = await encoderLookup.getMultipleEncoderInfos(encoderDids);
-
-    // Format recent jobs for dashboard display with encoder info
-    const formattedRecentJobs = recentJobs.map(job => {
-      const encoderDid = job.assigned_to || job.encoder_id;
-      const encoderInfo = encoderDid ? encoderInfoMap.get(encoderDid) : null;
-      
-      return {
-        id: job.id,
-        fullId: job.id, // Use UUID job.id instead of MongoDB _id
-        status: job.status,
-        videoOwner: job.metadata?.video_owner || job.owner || 'Unknown',
-        videoPermlink: job.metadata?.video_permlink || job.permlink || 'unknown',
-        videoSize: job.input?.size || job.input_size || 0,
-        videoSizeFormatted: formatFileSize(job.input?.size || job.input_size || 0),
-        createdAt: job.created_at,
-        createdAgo: formatRelativeTime(new Date(job.created_at)),
-        assignedTo: encoderDid,
-        encoderInfo: encoderInfo ? {
-          nodeName: encoderInfo.nodeName,
-          hiveAccount: encoderInfo.hiveAccount,
-          didKey: encoderInfo.didKey
-        } : null,
-        progress: job.progress || 0
-      };
-    });
-
-    const dashboardData = {
-      availableJobs: availableJobs.length,
-      jobsInProgress: jobsInProgress.length,
-      jobsCompletedToday: jobsCompletedToday.length,
-      activeEncoders: activeEncodersCount,
-      recentJobs: formattedRecentJobs,
-      workload: {
-        ratio: workloadRatio,
-        zone: workloadZone,
-        activeJobs: activeJobs,
-        activeEncoders: activeEncodersCount,
-        oldJobsDetected: oldJobsDetected
-      },
-      gatewayHealth: gatewayHealth,
-      encoderPerformance: {
-        score: performanceMetrics.score,
-        timeScore: performanceMetrics.timeScore,
-        failureScore: performanceMetrics.failureScore,
-        onlineScore: performanceMetrics.onlineScore,
-        avgEncodingTime: performanceMetrics.avgEncodingTime,
-        failureRate: performanceMetrics.failureRate,
-        onlineCount: performanceMetrics.onlineCount
-      },
-      gatewayHealthScore: {
-        score: gatewayHealthScoreData.score,
-        forcedCount: gatewayHealthScoreData.forcedCount,
-        totalChecked: gatewayHealthScoreData.totalChecked
-      }
-    };
-
-    // Check and send Discord alerts if needed
-    await Promise.all([
-      discordWebhook.checkAndAlert(workloadZone, {
-        ratio: workloadRatio,
-        activeJobs: activeJobs,
-        activeEncoders: activeEncodersCount,
-        oldJobsDetected: oldJobsDetected
-      }),
-      discordWebhook.checkGatewayHealthAndAlert(gatewayHealth)
-    ]);
-
-    logger.info('Dashboard data fetched successfully', {
-      availableJobs: dashboardData.availableJobs,
-      jobsInProgress: dashboardData.jobsInProgress,
-      jobsCompletedToday: dashboardData.jobsCompletedToday,
-      activeEncoders: dashboardData.activeEncoders,
-      recentJobsCount: dashboardData.recentJobs.length,
-      workloadZone: workloadZone,
-      workloadRatio: workloadRatio,
-      gatewayHealth: gatewayHealth
-    });
+    const enrichedDistribution = analytics.encoderDistribution.map(item => ({
+      ...item,
+      hiveAccount: encoderMap.get(item.encoder) || null
+    }));
 
     const response: ApiResponse = {
       success: true,
-      data: dashboardData
+      data: {
+        ...analytics,
+        encoderDistribution: enrichedDistribution
+      }
     };
 
     res.json(response);
   } catch (error) {
-    logger.error('Error fetching dashboard data', error);
+    logger.error('Error fetching embed analytics', error);
     const response: ApiResponse = {
       success: false,
-      error: 'Failed to fetch dashboard data'
+      error: 'Failed to fetch embed analytics'
     };
     res.status(500).json(response);
   }
 });
+
 
 /**
  * POST /api/statistics/test-discord
@@ -582,16 +348,5 @@ router.post('/test-discord', async (req, res) => {
     res.status(500).json(response);
   }
 });
-
-// Helper function to format file sizes
-function formatFileSize(bytes: number): string {
-  if (bytes === 0) return '0 Bytes';
-  
-  const k = 1024;
-  const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-}
 
 export default router;

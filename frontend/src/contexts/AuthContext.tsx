@@ -1,37 +1,45 @@
-import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import { createContext, useContext, useState, ReactNode } from 'react';
 
 interface AuthContextType {
   isAuthenticated: boolean;
-  checkAuth: () => Promise<void>;
+  authHeader: string | null;
+  login: (password: string) => Promise<boolean>;
+  logout: () => void;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [authHeader, setAuthHeader] = useState<string | null>(null);
 
-  const checkAuth = async () => {
+  const login = async (password: string): Promise<boolean> => {
+    const encoded = btoa(`admin:${password}`);
+    const header = `Basic ${encoded}`;
+
     try {
-      // Check against a protected endpoint that requires authentication
       const response = await fetch('/api/encoders/auth/check', {
-        method: 'GET',
-        credentials: 'include'
+        headers: { Authorization: header }
       });
 
-      // If we get 200, credentials are cached and valid
-      // If we get 401, not authenticated
-      setIsAuthenticated(response.ok);
-    } catch (error) {
-      setIsAuthenticated(false);
+      if (response.ok) {
+        setAuthHeader(header);
+        setIsAuthenticated(true);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
     }
   };
 
-  useEffect(() => {
-    checkAuth();
-  }, []);
+  const logout = () => {
+    setAuthHeader(null);
+    setIsAuthenticated(false);
+  };
 
   return (
-    <AuthContext.Provider value={{ isAuthenticated, checkAuth }}>
+    <AuthContext.Provider value={{ isAuthenticated, authHeader, login, logout }}>
       {children}
     </AuthContext.Provider>
   );

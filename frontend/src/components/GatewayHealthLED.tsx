@@ -1,100 +1,133 @@
-import { Box, Typography, Paper } from '@mui/material';
+import { useState, useEffect } from 'react';
+import { Box, Typography, CircularProgress } from '@mui/material';
 
-export type GatewayHealthStatus = 'healthy' | 'faulty' | 'dead';
-
-interface GatewayHealthLEDProps {
-  status: GatewayHealthStatus;
-  size?: number;
+interface HealthData {
+  alive: boolean;
+  responseTime: number;
+  lastCheck: string;
 }
 
-export function GatewayHealthLED({ status, size = 180 }: GatewayHealthLEDProps) {
-  const getStatusColor = (status: GatewayHealthStatus) => {
-    switch (status) {
-      case 'healthy': return '#4caf50';
-      case 'faulty': return '#ff9800';
-      case 'dead': return '#f44336';
-      default: return '#9e9e9e';
+export function EmbedServiceHealth() {
+  const [health, setHealth] = useState<HealthData | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const fetchHealth = async () => {
+    try {
+      const res = await fetch('/api/health/embed');
+      const data = await res.json();
+      if (data.success) setHealth(data.data);
+    } catch {
+      setHealth({ alive: false, responseTime: 0, lastCheck: new Date().toISOString() });
+    } finally {
+      setLoading(false);
     }
   };
 
-  const getStatusLabel = (status: GatewayHealthStatus) => {
-    switch (status) {
-      case 'healthy': return 'Healthy';
-      case 'faulty': return 'Faulty';
-      case 'dead': return 'Dead';
-      default: return 'Unknown';
-    }
-  };
+  useEffect(() => {
+    fetchHealth();
+    const id = setInterval(fetchHealth, 30000);
+    return () => clearInterval(id);
+  }, []);
 
-  const getStatusDescription = (status: GatewayHealthStatus) => {
-    switch (status) {
-      case 'healthy': return 'Gateway operating normally';
-      case 'faulty': return 'Encoders bypassing gateway';
-      case 'dead': return 'Gateway not responding';
-      default: return '';
-    }
-  };
+  if (loading) {
+    return (
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, p: 2 }}>
+        <CircularProgress size={16} thickness={5} sx={{ color: '#22d3ee' }} />
+        <Typography sx={{ fontFamily: "'JetBrains Mono'", fontSize: '0.7rem', color: '#4a6180' }}>
+          checking…
+        </Typography>
+      </Box>
+    );
+  }
 
-  const color = getStatusColor(status);
-  const ledSize = size * 0.4; // LED takes 40% of total size
+  const alive = health?.alive ?? false;
+  const color = alive ? '#10b981' : '#f43f5e';
+  const ledClass = alive ? 'led-online' : 'led-offline';
 
   return (
-    <Paper elevation={3} sx={{ p: 2, width: size + 40, textAlign: 'center', height: '100%' }}>
-      <Typography variant="h6" gutterBottom>
-        Gateway Health
-      </Typography>
-      
-      <Box 
-        sx={{ 
-          display: 'flex', 
-          justifyContent: 'center', 
-          alignItems: 'center',
-          height: size,
-          position: 'relative'
+    <Box
+      sx={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 2,
+        px: 2.5,
+        py: 1.5,
+        border: '1px solid #1a2d45',
+        borderRadius: '8px',
+        backgroundColor: '#0c1525',
+      }}
+    >
+      {/* Glowing LED orb */}
+      <Box
+        className={ledClass}
+        sx={{
+          width: 10,
+          height: 10,
+          borderRadius: '50%',
+          backgroundColor: color,
+          flexShrink: 0,
         }}
-      >
-        {/* LED Circle with glow effect */}
-        <Box
+      />
+      <Box>
+        <Typography
           sx={{
-            width: ledSize,
-            height: ledSize,
-            borderRadius: '50%',
-            backgroundColor: color,
-            boxShadow: `0 0 20px ${color}, 0 0 40px ${color}80, inset 0 0 10px rgba(255,255,255,0.3)`,
-            border: `3px solid ${color}`,
-            position: 'relative',
-            '&::before': {
-              content: '""',
-              position: 'absolute',
-              top: '15%',
-              left: '15%',
-              width: '30%',
-              height: '30%',
-              backgroundColor: 'rgba(255, 255, 255, 0.6)',
-              borderRadius: '50%',
-              filter: 'blur(5px)'
-            }
-          }}
-        />
-      </Box>
-
-      <Box sx={{ mt: 2 }}>
-        <Typography 
-          variant="h6" 
-          sx={{ 
-            color: color, 
-            fontWeight: 'bold',
-            mb: 1,
-            textTransform: 'uppercase'
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: '0.65rem',
+            fontWeight: 600,
+            color: color,
+            letterSpacing: '0.1em',
+            textTransform: 'uppercase',
+            lineHeight: 1.2,
           }}
         >
-          {getStatusLabel(status)}
+          {alive ? 'Online' : 'Offline'}
         </Typography>
-        
-        <Typography variant="body2" color="text.secondary">
-          {getStatusDescription(status)}
+        <Typography
+          sx={{
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: '0.6rem',
+            color: '#4a6180',
+            lineHeight: 1.2,
+          }}
+        >
+          embed.3speak.tv
+          {alive && health?.responseTime ? ` · ${health.responseTime}ms` : ''}
         </Typography>
       </Box>
-    </Paper>
+    </Box>
+  );
+}
+
+export function EmbedServiceHealthLED() {
+  const [health, setHealth] = useState<HealthData | null>(null);
+
+  useEffect(() => {
+    const go = async () => {
+      try {
+        const res = await fetch('/api/health/embed');
+        const data = await res.json();
+        if (data.success) setHealth(data.data);
+      } catch {
+        setHealth({ alive: false, responseTime: 0, lastCheck: new Date().toISOString() });
+      }
+    };
+    go();
+    const id = setInterval(go, 30000);
+    return () => clearInterval(id);
+  }, []);
+
+  const alive = health?.alive ?? false;
+  const color = alive ? '#10b981' : '#f43f5e';
+
+  return (
+    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+      <Box
+        className={alive ? 'led-online' : 'led-offline'}
+        sx={{ width: 7, height: 7, borderRadius: '50%', backgroundColor: color }}
+      />
+      <Typography sx={{ fontFamily: "'JetBrains Mono'", fontSize: '0.65rem', color, letterSpacing: '0.06em' }}>
+        {alive ? 'online' : 'offline'}
+      </Typography>
+    </Box>
   );
 }
