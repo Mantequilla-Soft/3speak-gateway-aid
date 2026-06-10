@@ -43,6 +43,26 @@ router.get('/online', async (req, res) => {
 });
 
 /**
+ * GET /api/encoders/status
+ * Proxy to embed service encoder status endpoint
+ */
+router.get('/status', async (req, res) => {
+  try {
+    const response = await fetch('https://embed.3speak.tv/api/v0/encoders/status', {
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!response.ok) {
+      throw new Error(`Upstream returned ${response.status}`);
+    }
+    const data = await response.json();
+    res.json(data);
+  } catch (error) {
+    logger.error('Error fetching encoder status', error);
+    res.status(502).json({ success: false, error: 'Failed to fetch encoder status' });
+  }
+});
+
+/**
  * GET /api/encoders
  * Get all registered encoders with their last activity
  */

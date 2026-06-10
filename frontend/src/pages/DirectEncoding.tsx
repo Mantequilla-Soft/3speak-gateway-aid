@@ -116,6 +116,106 @@ function LoadMeter({ processingNow, onlineEncoders }: { processingNow: number; o
   );
 }
 
+interface EncoderStatus {
+  name: string;
+  access: 'managed' | 'community';
+  operator: string | null;
+  lastSeenAt: string | null;
+}
+
+function relativeTime(iso: string): string {
+  const diffMs = Date.now() - new Date(iso).getTime();
+  const s = Math.floor(diffMs / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
+}
+
+function EncoderStatusPanel() {
+  const [encoders, setEncoders] = useState<EncoderStatus[]>([]);
+
+  useEffect(() => {
+    const fetch_ = async () => {
+      try {
+        const res = await fetch('/api/encoders/status');
+        const data = await res.json();
+        if (data.success && Array.isArray(data.encoders)) setEncoders(data.encoders);
+      } catch { /* silently ignore */ }
+    };
+    fetch_();
+    const id = setInterval(fetch_, 30000);
+    return () => clearInterval(id);
+  }, []);
+
+  if (encoders.length === 0) return null;
+
+  const ONLINE_THRESHOLD_MS = 5 * 60 * 1000;
+
+  return (
+    <Paper sx={{ p: 2.5, mb: 3 }}>
+      <Typography variant="overline" sx={{ color: '#4a6180', mb: 1.5, display: 'block' }}>
+        Encoder Network
+      </Typography>
+      <Stack direction="row" spacing={1.5} flexWrap="wrap" useFlexGap>
+        {encoders.map((enc) => {
+          const isManaged = enc.access === 'managed';
+          const isOnline = !isManaged && enc.lastSeenAt != null &&
+            Date.now() - new Date(enc.lastSeenAt).getTime() < ONLINE_THRESHOLD_MS;
+
+          const color = isManaged ? '#22d3ee' : isOnline ? '#10b981' : '#4a6180';
+          const ledClass = isManaged ? 'led-cyan' : isOnline ? 'led-online' : '';
+          const label = isManaged ? 'MANAGED' : isOnline ? 'ONLINE' : 'OFFLINE';
+          const subLabel = isManaged
+            ? enc.name
+            : enc.operator
+              ? `@${enc.operator}`
+              : enc.name;
+          const tooltip = isManaged
+            ? 'Push-dispatched — no heartbeat'
+            : enc.lastSeenAt
+              ? `Last seen ${relativeTime(enc.lastSeenAt)}`
+              : 'Never seen';
+
+          return (
+            <Tooltip key={enc.name} title={tooltip} arrow>
+              <Box sx={{
+                display: 'flex', alignItems: 'center', gap: 1,
+                px: 1.5, py: 0.75,
+                border: `1px solid ${isManaged || isOnline ? color + '33' : '#1a2d45'}`,
+                borderRadius: '6px', backgroundColor: '#111e30', cursor: 'default',
+              }}>
+                <Box className={ledClass} sx={{
+                  width: 7, height: 7, borderRadius: '50%',
+                  backgroundColor: color, flexShrink: 0,
+                }} />
+                <Box>
+                  <Typography sx={{
+                    fontFamily: "'JetBrains Mono', monospace", fontSize: '0.72rem',
+                    color: isManaged || isOnline ? color : '#4a6180',
+                    fontWeight: 600, lineHeight: 1.2,
+                  }}>
+                    {subLabel}
+                  </Typography>
+                  <Typography sx={{
+                    fontFamily: "'JetBrains Mono', monospace", fontSize: '0.6rem',
+                    color: '#4a6180', lineHeight: 1.2, textTransform: 'uppercase',
+                    letterSpacing: '0.06em',
+                  }}>
+                    {label}{!isManaged && enc.lastSeenAt ? ` · ${relativeTime(enc.lastSeenAt)}` : ''}
+                  </Typography>
+                </Box>
+              </Box>
+            </Tooltip>
+          );
+        })}
+      </Stack>
+    </Paper>
+  );
+}
+
 const PAGE_SIZE = 30;
 
 export function DirectEncoding() {
@@ -339,6 +439,9 @@ export function DirectEncoding() {
           ))}
         </Grid>
       )}
+
+      {/* Encoder Network Status */}
+      <EncoderStatusPanel />
 
       {/* Encoder Distribution */}
       {stats && stats.encoderDistribution.length > 0 && (
